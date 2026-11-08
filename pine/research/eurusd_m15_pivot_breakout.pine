@@ -1,0 +1,385 @@
+//@version=6
+// =============================================================================
+// EUR/USD M15 Pivot Breakout: independent research prototype (future EA candidate)
+// -----------------------------------------------------------------------------
+// Origin:       swing-level idea from "Pivot Points High Low & Missed Reversal
+//               Levels [LuxAlgo]" (CC BY-NC-SA 4.0, © LuxAlgo). The logic is
+//               rewritten from Pine built-ins. No LuxAlgo code is copied, but
+//               the concept is credited and use stays non-commercial.
+// Scope:        separate from the Donchian benchmark (pine/forex/). Not part
+//               of the original MVP strategy.
+// NOT EVIDENCE: Strategy Tester results do not prove profitability (D08/D11).
+//               Profitability requires Python research with costs,
+//               out-of-sample and walk-forward tests.
+//
+// Why the indicator is not traded as drawn
+//   ta.pivothigh/low(N, N) confirms a pivot N bars AFTER it forms, and the
+//   indicator draws the label back on the pivot bar. Trading at the drawn
+//   label is look-ahead. Its "missed" (ghost) pivots are only known when the
+//   next same-type pivot is confirmed, and the last-bar ghost repaints. This
+//   script uses only the confirmed level, from its confirmation bar onward.
+//
+// Rules
+//   Level  : last confirmed pivot high (long) / pivot low (short). Each level
+//            can be broken once. A break rejected by the filters uses up the
+//            level, so a late re-cross can't trigger a stale entry.
+//   Entry  : confirmed M15 close beyond the level. Market order, filled at
+//            the next bar's open.
+//   Filters: reopen no entries in the first hours after a weekend or holiday
+//                   gap (default 2 h). Those bars gap through levels and
+//                   inflate volume and ATR.
+//            trend  EMA fast > EMA slow (short: mirror)
+//            RSI    between the midline and the overbought level (short: mirror)
+//            volume at least volumeMultiplier x SMA(volume). On forex this is
+//                   TradingView TICK volume, a weak proxy for real volume.
+//   Exits  : stop = slAtrMultiplier x ATR, target = tpAtrMultiplier x ATR,
+//            both captured on the signal bar and measured from the actual fill.
+//            Never moved, except by the optional breakeven move (v0.7).
+//   Limits : one position at a time, no pyramiding, no reversal, no
+//            martingale or grid. Risk 0.25% of equity per trade (D05).
+//   Costs  : default 2 ticks slippage plus 3.5 USD per 100k units per side.
+//            TradingView does not model spread or swap.
+//   Intrabar: if the stop and target are both inside one bar, TradingView's
+//            broker emulator guesses the price path from OHLC. The result of
+//            such a bar is an assumption, not a fact.
+//
+// Version: bump on every change, in THREE places: this changelog, the
+// strategy() title/shorttitle and SCRIPT_VERSION. Pine requires strategy() to
+// be the first statement, so the title can't reuse the constant.
+//   v0.7  Exit diamonds colored by outcome (TP gold, SL purple, breakeven grey).
+//         Optional breakeven stop (default OFF, so results match v0.6 until
+//         enabled): once a trade reaches +X R on a closed bar, the stop moves
+//         to entry + 1 pip from the next bar. The target is unchanged.
+//   v0.6  Display only, trading logic unchanged: each level is drawn from its
+//         swing candle (dotted until confirmed, solid after) to its breakout.
+//         No vertical connector when a new pivot replaces an unbroken level.
+//   v0.5  30:1 margin (3.33%): 100% margin silently dropped tight-stop orders.
+//         Version shown in the title and the statistics table.
+//   v0.4  Looser defaults (pivot 10, trend = EMA fast vs slow only, RSI
+//         50-80 / 20-50, volume >= 1.0 x SMA). Filter statistics table.
+//   v0.3  Small markers, details on mouse-over. Exit markers.
+//   v0.2  Skip entries for 2 h after a weekend / holiday reopen.
+//   v0.1  First version: pivot breakout, trend / RSI / volume filters, ATR SL/TP.
+// =============================================================================
+strategy(
+     title                   = "EURUSD M15 Pivot Breakout v0.7 (research prototype)",
+     shorttitle              = "Pivot BO M15 v0.7",
+     overlay                 = true,
+     pyramiding              = 0,
+     process_orders_on_close = false,
+     calc_on_every_tick      = false,
+     calc_on_order_fills     = false,
+     initial_capital         = 10000,
+     // Pine v6 defaults to 100% margin (no leverage). M15 stops are tight, so
+     // 0.25% risk needs positions larger than equity, and TradingView silently
+     // drops those orders: only wide-stop trades got filled. 3.33% = 30:1,
+     // the usual retail leverage cap on major FX pairs.
+     margin_long             = 3.33,
+     margin_short            = 3.33,
+     currency                = currency.USD,
+     commission_type         = strategy.commission.cash_per_contract,
+     commission_value        = 0.000035,
+     slippage                = 2,
+     max_labels_count        = 500,
+     max_lines_count         = 500)
+
+// ---- Fixed constraints (not tunable) ----------------------------------------------
+// D05: 0.25% of equity per trade.
+const float  RISK_FRACTION      = 0.0025
+// 0.01 lot = 1,000 base-currency units. Sizing rounds down to this step.
+const float  LOT_STEP_UNITS     = 1000.0
+const string REQUIRED_TIMEFRAME = "15"
+const string STOP_TAG           = "ATR_SL"
+const string TARGET_TAG         = "ATR_TP"
+const string BREAKEVEN_TAG      = "BE_SL"
+// Breakeven stop sits 1 pip beyond entry so it roughly covers costs.
+const int    BREAKEVEN_OFFSET_TICKS = 10
+const string SCRIPT_VERSION     = "v0.7"
+const string TIME_FORMAT        = "yyyy-MM-dd HH:mm"
+const int    MS_PER_HOUR        = 3600000
+// A gap between bars longer than this means the market has reopened.
+const int    REOPEN_GAP_HOURS   = 24
+// EURUSD quotes 5 decimals: 1 pip = 10 ticks.
+const int    TICKS_PER_PIP      = 10
+
+// Marker colors: entries, exits and skips are told apart by color and shape.
+const color  LONG_COLOR         = #00c853
+const color  SHORT_COLOR        = #d50000
+const color  TP_EXIT_COLOR      = #ffd600
+const color  SL_EXIT_COLOR      = #aa00ff
+const color  BE_EXIT_COLOR      = #90a4ae
+const color  SKIP_COLOR         = #9e9e9e
+const color  RESISTANCE_COLOR   = #ef5350
+const color  SUPPORT_COLOR      = #26a69a
+
+enum DirectionMode
+    LONG_ONLY  = "LONG_ONLY"
+    SHORT_ONLY = "SHORT_ONLY"
+    BOTH       = "BOTH"
+
+// ---- Inputs ------------------------------------------------------------------------
+directionMode    = input.enum(DirectionMode.BOTH, "Direction mode")
+pivotLength      = input.int(10, "Pivot length (bars each side)", minval = 2, group = "Pivots",
+     tooltip = "A pivot is confirmed this many bars after it forms. LuxAlgo default 50 = 12.5 h delay on M15.")
+
+useTrendFilter   = input.bool(true, "Use trend filter", group = "Trend")
+emaFastLength    = input.int(50, "EMA fast", minval = 1, group = "Trend")
+emaSlowLength    = input.int(200, "EMA slow", minval = 2, group = "Trend")
+
+useRsiFilter     = input.bool(true, "Use RSI filter", group = "RSI")
+rsiLength        = input.int(14, "RSI length", minval = 2, group = "RSI")
+rsiMidline       = input.float(50.0, "RSI midline", group = "RSI")
+rsiOverbought    = input.float(80.0, "RSI overbought (long ceiling)", group = "RSI")
+rsiOversold      = input.float(20.0, "RSI oversold (short floor)", group = "RSI")
+
+useVolumeFilter  = input.bool(true, "Use volume filter", group = "Volume")
+volumeLength     = input.int(20, "Volume SMA length", minval = 1, group = "Volume")
+volumeMultiplier = input.float(1.0, "Volume >= x SMA", minval = 0.0, step = 0.1, group = "Volume")
+
+atrLength        = input.int(14, "ATR length", minval = 1, group = "Exits")
+slAtrMultiplier  = input.float(1.5, "Stop-loss x ATR", minval = 0.1, step = 0.1, group = "Exits")
+tpAtrMultiplier  = input.float(3.0, "Take-profit x ATR", minval = 0.1, step = 0.1, group = "Exits")
+breakevenAtR     = input.float(0.0, "Move stop to breakeven at +R (0 = off)", minval = 0.0, step = 0.25, group = "Exits",
+     tooltip = "R = the initial stop distance. Checked on closed bars; the new stop applies from the next bar.")
+
+useReopenFilter  = input.bool(true, "Skip entries after market reopen", group = "Session")
+reopenSkipHours  = input.float(2.0, "Hours to skip after reopen", minval = 0.25, step = 0.25, group = "Session",
+     tooltip = "The first bars after the weekend (or a holiday) gap through levels and inflate volume and ATR.")
+
+showLabels       = input.bool(true, "Show signal labels", group = "Display")
+showRejected     = input.bool(true, "Mark filter-rejected breakouts", group = "Display")
+showStats        = input.bool(true, "Show filter statistics table", group = "Display")
+displayTimeZone  = input.string("America/New_York", "Label timezone", options = ["America/New_York", "UTC"], group = "Display")
+
+if timeframe.period != REQUIRED_TIMEFRAME
+    runtime.error("Pivot Breakout M15: apply this script to a 15-minute chart only.")
+
+// ---- Indicators -------------------------------------------------------------------
+pivotHigh = ta.pivothigh(high, pivotLength, pivotLength)
+pivotLow  = ta.pivotlow(low, pivotLength, pivotLength)
+emaFast   = ta.ema(close, emaFastLength)
+emaSlow   = ta.ema(close, emaSlowLength)
+rsiValue  = ta.rsi(close, rsiLength)
+volumeAvg = ta.sma(volume, volumeLength)
+// ta.atr uses RMA (Wilder smoothing).
+atrValue  = ta.atr(atrLength)
+
+totalVolume = ta.cum(nz(volume))
+if useVolumeFilter and barstate.islast and totalVolume == 0
+    runtime.error("This feed has no volume. Use a feed with tick volume (e.g. OANDA:EURUSD) or turn off the volume filter.")
+
+// ---- Market reopen (weekend or holiday) ---------------------------------------------
+// A gap longer than REOPEN_GAP_HOURS between bars means the market has just
+// reopened. Detected from bar times, so it does not depend on timezone or DST.
+var int reopenTime = na
+if not na(time[1]) and time - time[1] > REOPEN_GAP_HOURS * MS_PER_HOUR
+    reopenTime := time
+inReopenWindow = not na(reopenTime) and time - reopenTime < reopenSkipHours * MS_PER_HOUR
+
+// ---- Swing levels (known from the confirmation bar onward) ----------------------------
+var float resistanceLevel  = na
+var float supportLevel     = na
+var bool  resistanceBroken = true
+var bool  supportBroken    = true
+
+// Display: each level is drawn from its swing candle. Dotted = not yet known
+// (the pivotLength bars before confirmation), solid = tradable. The solid line
+// is extended bar by bar until the level breaks or a new pivot replaces it.
+var line resistanceLine = na
+var line supportLine    = na
+
+newLevelLines(float level, color levelColor) =>
+    line.new(bar_index - pivotLength, level, bar_index, level, color = levelColor, style = line.style_dotted, width = 1)
+    line.new(bar_index, level, bar_index, level, color = levelColor, style = line.style_solid, width = 2)
+
+if not na(pivotHigh)
+    resistanceLevel  := pivotHigh
+    resistanceBroken := false
+    resistanceLine   := newLevelLines(pivotHigh, RESISTANCE_COLOR)
+if not na(pivotLow)
+    supportLevel  := pivotLow
+    supportBroken := false
+    supportLine   := newLevelLines(pivotLow, SUPPORT_COLOR)
+
+// ---- Helpers ----------------------------------------------------------------------
+formatTime(int t) =>
+    str.format_time(t, TIME_FORMAT, displayTimeZone)
+
+formatPrice(float p) =>
+    str.tostring(p, format.mintick)
+
+// Units sized so the stop risks RISK_FRACTION of equity, rounded down to the lot step.
+riskSizedUnits(float stopDistance) =>
+    float riskAmount  = strategy.equity * RISK_FRACTION
+    float riskPerUnit = stopDistance * syminfo.pointvalue
+    math.floor(riskAmount / riskPerUnit / LOT_STEP_UNITS) * LOT_STEP_UNITS
+
+// Small marker with no text; the details appear only on mouse-over.
+marker(int x, float y, string ylocation, string style, color markerColor, string details) =>
+    label.new(x, y, "", yloc = ylocation, style = style, color = markerColor, size = size.small, tooltip = details)
+
+// Names of the filters a candidate fails; empty when all pass.
+failedFilters(bool sessionOk, bool trendOk, bool rsiOk, bool volumeOk) =>
+    string failed = ""
+    if not sessionOk
+        failed += " reopen"
+    if not trendOk
+        failed += " trend"
+    if not rsiOk
+        failed += " RSI"
+    if not volumeOk
+        failed += " volume"
+    failed
+
+// ---- Breakouts (completed bars only) --------------------------------------------------
+barClosed = barstate.isconfirmed
+dataReady = not na(emaSlow) and not na(rsiValue) and not na(atrValue) and (not useVolumeFilter or not na(volumeAvg))
+
+longBreakout  = barClosed and dataReady and not resistanceBroken and close > resistanceLevel
+shortBreakout = barClosed and dataReady and not supportBroken and close < supportLevel
+
+// Every break uses up its level, whether or not a trade is taken.
+if longBreakout
+    resistanceBroken := true
+if shortBreakout
+    supportBroken := true
+
+// Extend each active level to this bar; on its breakout bar it ends here.
+if not na(resistanceLine) and (not resistanceBroken or longBreakout)
+    resistanceLine.set_x2(bar_index)
+if not na(supportLine) and (not supportBroken or shortBreakout)
+    supportLine.set_x2(bar_index)
+
+// ---- Filters ------------------------------------------------------------------------
+sessionOk    = not useReopenFilter or not inReopenWindow
+volumeOk     = not useVolumeFilter or volume >= volumeMultiplier * volumeAvg
+longTrendOk  = not useTrendFilter or emaFast > emaSlow
+shortTrendOk = not useTrendFilter or emaFast < emaSlow
+longRsiOk    = not useRsiFilter or (rsiValue > rsiMidline and rsiValue < rsiOverbought)
+shortRsiOk   = not useRsiFilter or (rsiValue < rsiMidline and rsiValue > rsiOversold)
+
+allowLong  = directionMode != DirectionMode.SHORT_ONLY
+allowShort = directionMode != DirectionMode.LONG_ONLY
+flat       = strategy.position_size == 0
+
+longCandidate  = allowLong and flat and longBreakout
+shortCandidate = allowShort and flat and shortBreakout
+longFailed     = failedFilters(sessionOk, longTrendOk, longRsiOk, volumeOk)
+shortFailed    = failedFilters(sessionOk, shortTrendOk, shortRsiOk, volumeOk)
+longSignal     = longCandidate and longFailed == ""
+shortSignal    = shortCandidate and shortFailed == ""
+
+// ---- Orders -------------------------------------------------------------------------
+// The open trade's ID and initial distances, kept for the breakeven move.
+var string activeEntryId     = ""
+var int    activeStopTicks   = 0
+var int    activeTargetTicks = 0
+var bool   breakevenSet      = false
+
+if longSignal or shortSignal
+    float  stopDistance = slAtrMultiplier * atrValue
+    float  units        = riskSizedUnits(stopDistance)
+    string side         = longSignal ? "LONG" : "SHORT"
+    float  level        = longSignal ? resistanceLevel : supportLevel
+    string markerYloc   = longSignal ? yloc.belowbar : yloc.abovebar
+    if units < LOT_STEP_UNITS
+        // D05 min-lot rule: skip, never round up.
+        if showLabels
+            marker(bar_index, na, markerYloc, label.style_circle, SKIP_COLOR, "SKIP " + side + "\nsize below 1,000 units at 0.25% risk")
+    else
+        int    stopTicks   = math.round(stopDistance / syminfo.mintick)
+        int    targetTicks = math.round(tpAtrMultiplier * atrValue / syminfo.mintick)
+        string entryId     = (longSignal ? "L" : "S") + str.tostring(bar_index)
+        // Placed at this close; fills at the next bar's open. `loss` and `profit`
+        // are ticks from the actual fill price.
+        strategy.entry(entryId, longSignal ? strategy.long : strategy.short, qty = units, comment = side)
+        strategy.exit(entryId + "-X", from_entry = entryId, loss = stopTicks, profit = targetTicks, comment_loss = STOP_TAG, comment_profit = TARGET_TAG)
+        activeEntryId     := entryId
+        activeStopTicks   := stopTicks
+        activeTargetTicks := targetTicks
+        breakevenSet      := false
+        if showLabels
+            string reason = (longSignal ? "close > pivot high " : "close < pivot low ") + formatPrice(level)
+                 + "\nRSI " + str.tostring(rsiValue, "#.0") + "  vol/avg " + str.tostring(volume / volumeAvg, "#.00")
+                 + "\nATR " + formatPrice(atrValue) + "  SL " + str.tostring(stopTicks) + "t  TP " + str.tostring(targetTicks) + "t"
+                 + "\nsignal " + formatTime(time_close) + "  qty " + str.tostring(units, "#")
+                 + "\nfills at the next bar's open"
+            marker(bar_index, na, markerYloc, longSignal ? label.style_arrowup : label.style_arrowdown, longSignal ? LONG_COLOR : SHORT_COLOR, entryId + " " + side + " SIGNAL\n" + reason)
+
+// Exit marker at the exit price, on the bar where the trade closed.
+// Breakeven: decided on a closed bar, so the moved stop works from the next bar.
+if breakevenAtR > 0 and barClosed and strategy.position_size != 0 and not breakevenSet
+    bool  isLong     = strategy.position_size > 0
+    float entryPrice = strategy.opentrades.entry_price(0)
+    float riskDist   = activeStopTicks * syminfo.mintick
+    float favourable = isLong ? high - entryPrice : entryPrice - low
+    if favourable >= breakevenAtR * riskDist
+        float offset = BREAKEVEN_OFFSET_TICKS * syminfo.mintick
+        float target = activeTargetTicks * syminfo.mintick
+        strategy.exit(activeEntryId + "-X", from_entry = activeEntryId,
+             stop = isLong ? entryPrice + offset : entryPrice - offset,
+             limit = isLong ? entryPrice + target : entryPrice - target,
+             comment_loss = BREAKEVEN_TAG, comment_profit = TARGET_TAG)
+        breakevenSet := true
+
+var int knownClosedCount = 0
+if strategy.closedtrades > knownClosedCount
+    int   i          = strategy.closedtrades - 1
+    float entryPrice = strategy.closedtrades.entry_price(i)
+    float exitPrice  = strategy.closedtrades.exit_price(i)
+    float pips       = (exitPrice - entryPrice) / (syminfo.mintick * TICKS_PER_PIP) * math.sign(strategy.closedtrades.size(i))
+    string exitTag   = strategy.closedtrades.exit_comment(i)
+    color  exitColor = exitTag == TARGET_TAG ? TP_EXIT_COLOR : exitTag == BREAKEVEN_TAG ? BE_EXIT_COLOR : SL_EXIT_COLOR
+    if showLabels
+        marker(bar_index, exitPrice, yloc.price, label.style_diamond, exitColor,
+             strategy.closedtrades.entry_id(i) + " EXIT " + exitTag
+             + "\nentry " + formatPrice(entryPrice) + "  exit " + formatPrice(exitPrice)
+             + "\n" + str.tostring(pips, "#.0") + " pips  net " + str.tostring(strategy.closedtrades.profit(i), "#.##") + " USD"
+             + "\n" + formatTime(strategy.closedtrades.exit_time(i)))
+    knownClosedCount := strategy.closedtrades
+
+// Rejected breakouts: grey cross, failing filters in the tooltip.
+if showRejected and longCandidate and not longSignal
+    marker(bar_index, na, yloc.abovebar, label.style_xcross, SKIP_COLOR, "LONG rejected:" + longFailed)
+if showRejected and shortCandidate and not shortSignal
+    marker(bar_index, na, yloc.belowbar, label.style_xcross, SKIP_COLOR, "SHORT rejected:" + shortFailed)
+
+// ---- Plots --------------------------------------------------------------------------
+plot(emaFast, "EMA fast", color = color.new(color.orange, 30))
+plot(emaSlow, "EMA slow", color = color.new(color.blue, 30))
+// Confirmed pivots, drawn on their CONFIRMATION bar: when the level became tradable.
+plotshape(not na(pivotHigh), "Pivot high confirmed", shape.triangledown, location.abovebar, color.new(RESISTANCE_COLOR, 40), size = size.tiny)
+plotshape(not na(pivotLow), "Pivot low confirmed", shape.triangleup, location.belowbar, color.new(SUPPORT_COLOR, 40), size = size.tiny)
+
+// ---- Filter statistics ----------------------------------------------------------------
+// Counts every breakout so the bottleneck filter is visible. A breakout that
+// fails several filters is counted under each of them.
+var int breakoutCount   = 0
+var int inPositionCount = 0
+var int takenCount      = 0
+var int reopenFailCount = 0
+var int trendFailCount  = 0
+var int rsiFailCount    = 0
+var int volumeFailCount = 0
+
+longBreakoutAllowed  = allowLong and longBreakout
+shortBreakoutAllowed = allowShort and shortBreakout
+breakoutCount   += (longBreakoutAllowed ? 1 : 0) + (shortBreakoutAllowed ? 1 : 0)
+inPositionCount += ((longBreakoutAllowed or shortBreakoutAllowed) and not flat) ? 1 : 0
+takenCount      += (longSignal or shortSignal) ? 1 : 0
+// Normally one candidate per bar (a close is rarely above resistance AND below support).
+if longCandidate or shortCandidate
+    reopenFailCount += sessionOk ? 0 : 1
+    trendFailCount  += (longCandidate ? longTrendOk : shortTrendOk) ? 0 : 1
+    rsiFailCount    += (longCandidate ? longRsiOk : shortRsiOk) ? 0 : 1
+    volumeFailCount += volumeOk ? 0 : 1
+
+var table statsTable = table.new(position.top_right, 2, 8, bgcolor = color.new(color.black, 20), border_width = 1)
+if showStats and barstate.islast
+    array<string> names  = array.from("Version", "Breakouts", "Signals", "Blocked: in position", "Failed: reopen", "Failed: trend", "Failed: RSI", "Failed: volume")
+    array<int>    values = array.from(breakoutCount, takenCount, inPositionCount, reopenFailCount, trendFailCount, rsiFailCount, volumeFailCount)
+    table.cell(statsTable, 0, 0, names.get(0), text_color = color.white, text_size = size.small, text_halign = text.align_left)
+    table.cell(statsTable, 1, 0, SCRIPT_VERSION, text_color = color.white, text_size = size.small)
+    for row = 1 to names.size() - 1
+        table.cell(statsTable, 0, row, names.get(row), text_color = color.white, text_size = size.small, text_halign = text.align_left)
+        table.cell(statsTable, 1, row, str.tostring(values.get(row - 1)), text_color = color.white, text_size = size.small)
