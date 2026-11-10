@@ -29,12 +29,25 @@
 //                   gap (default 2 h). Those bars gap through levels and
 //                   inflate volume and ATR.
 //            trend  EMA fast > EMA slow (short: mirror)
-//            RSI    between the midline and the overbought level (short: mirror)
+//            RSI    between the midline and the overbought level (short: mirror).
+//                   Default OFF since v0.8 (never rejected a trade in v0.7).
 //            volume at least volumeMultiplier x SMA(volume). On forex this is
 //                   TradingView TICK volume, a weak proxy for real volume.
-//   Exits  : stop = slAtrMultiplier x ATR, target = tpAtrMultiplier x ATR,
-//            both captured on the signal bar and measured from the actual fill.
-//            Never moved, except by the optional breakeven move (v0.7).
+//                   Default OFF since v0.8 (never rejected a trade in v0.7).
+//   Exits  : stop = slAtrMultiplier x ATR, captured on the signal bar and
+//            measured from the actual fill. Never moved, except by the
+//            optional breakeven move (v0.7).
+//            Target mode CHOCH (default): no fixed target. The trade is held
+//            until a change of character against it: a confirmed close
+//            beyond the latest unbroken opposite swing level (long: close
+//            below the last pivot low). Closed at the next bar's open.
+//            Target mode ATR: fixed target = tpAtrMultiplier x ATR.
+//   Shadow : every filter-rejected breakout is simulated with the same entry,
+//            stop and exit rules, without placing an order. The statistics
+//            table compares taken vs rejected trades in net R, so a filter
+//            can be judged on what it blocks. Shadow costs: 2 ticks slippage
+//            per side plus commission; spread and swap not modelled. If the
+//            stop and target fall in one bar, the shadow assumes the stop.
 //   Limits : one position at a time, no pyramiding, no reversal, no
 //            martingale or grid. Risk 0.25% of equity per trade (D05).
 //   Costs  : default 2 ticks slippage plus 3.5 USD per 100k units per side.
@@ -46,6 +59,12 @@
 // Version: bump on every change, in THREE places: this changelog, the
 // strategy() title/shorttitle and SCRIPT_VERSION. Pine requires strategy() to
 // be the first statement, so the title can't reuse the constant.
+//   v0.8  Trading logic changed. Target mode input, default CHOCH (hold until
+//         an opposite swing break, see Exits); ATR target kept as an option.
+//         Pivot length default 10 -> 5 (closer to SMC internal structure).
+//         RSI and volume filters default OFF (code kept): in v0.7 they never
+//         rejected a breakout. Shadow tracking of rejected breakouts and
+//         net R for taken vs rejected trades in the statistics table.
 //   v0.7  Exit diamonds colored by outcome (TP gold, SL purple, breakeven grey).
 //         Optional breakeven stop (default OFF, so results match v0.6 until
 //         enabled): once a trade reaches +X R on a closed bar, the stop moves
@@ -62,8 +81,8 @@
 //   v0.1  First version: pivot breakout, trend / RSI / volume filters, ATR SL/TP.
 // =============================================================================
 strategy(
-     title                   = "EURUSD M15 Pivot Breakout v0.7 (research prototype)",
-     shorttitle              = "Pivot BO M15 v0.7",
+     title                   = "EURUSD M15 Pivot Breakout v0.8 (research prototype)",
+     shorttitle              = "Pivot BO M15 v0.8",
      overlay                 = true,
      pyramiding              = 0,
      process_orders_on_close = false,
@@ -92,9 +111,14 @@ const string REQUIRED_TIMEFRAME = "15"
 const string STOP_TAG           = "ATR_SL"
 const string TARGET_TAG         = "ATR_TP"
 const string BREAKEVEN_TAG      = "BE_SL"
+const string CHOCH_TAG          = "CHOCH"
+// Shadow-trade costs. Must match `slippage` and `commission_value` in
+// strategy() above, which can't use these constants (it must come first).
+const int    SHADOW_SLIPPAGE_TICKS  = 2
+const float  COMMISSION_PER_UNIT    = 0.000035
 // Breakeven stop sits 1 pip beyond entry so it roughly covers costs.
 const int    BREAKEVEN_OFFSET_TICKS = 10
-const string SCRIPT_VERSION     = "v0.7"
+const string SCRIPT_VERSION     = "v0.8"
 const string TIME_FORMAT        = "yyyy-MM-dd HH:mm"
 const int    MS_PER_HOUR        = 3600000
 // A gap between bars longer than this means the market has reopened.
@@ -108,6 +132,7 @@ const color  SHORT_COLOR        = #d50000
 const color  TP_EXIT_COLOR      = #ffd600
 const color  SL_EXIT_COLOR      = #aa00ff
 const color  BE_EXIT_COLOR      = #90a4ae
+const color  CHOCH_EXIT_COLOR   = #00b8d4
 const color  SKIP_COLOR         = #9e9e9e
 const color  RESISTANCE_COLOR   = #ef5350
 const color  SUPPORT_COLOR      = #26a69a
@@ -117,30 +142,36 @@ enum DirectionMode
     SHORT_ONLY = "SHORT_ONLY"
     BOTH       = "BOTH"
 
+enum TargetMode
+    CHOCH = "CHoCH: hold until an opposite swing break"
+    ATR   = "ATR: fixed target"
+
 // ---- Inputs ------------------------------------------------------------------------
 directionMode    = input.enum(DirectionMode.BOTH, "Direction mode")
-pivotLength      = input.int(10, "Pivot length (bars each side)", minval = 2, group = "Pivots",
-     tooltip = "A pivot is confirmed this many bars after it forms. LuxAlgo default 50 = 12.5 h delay on M15.")
+pivotLength      = input.int(5, "Pivot length (bars each side)", minval = 2, group = "Pivots",
+     tooltip = "A pivot is confirmed this many bars after it forms (5 = 75 min on M15). Also sets the swing used by the CHoCH exit.")
 
 useTrendFilter   = input.bool(true, "Use trend filter", group = "Trend")
 emaFastLength    = input.int(50, "EMA fast", minval = 1, group = "Trend")
 emaSlowLength    = input.int(200, "EMA slow", minval = 2, group = "Trend")
 
-useRsiFilter     = input.bool(true, "Use RSI filter", group = "RSI")
+useRsiFilter     = input.bool(false, "Use RSI filter", group = "RSI")
 rsiLength        = input.int(14, "RSI length", minval = 2, group = "RSI")
 rsiMidline       = input.float(50.0, "RSI midline", group = "RSI")
 rsiOverbought    = input.float(80.0, "RSI overbought (long ceiling)", group = "RSI")
 rsiOversold      = input.float(20.0, "RSI oversold (short floor)", group = "RSI")
 
-useVolumeFilter  = input.bool(true, "Use volume filter", group = "Volume")
+useVolumeFilter  = input.bool(false, "Use volume filter", group = "Volume")
 volumeLength     = input.int(20, "Volume SMA length", minval = 1, group = "Volume")
 volumeMultiplier = input.float(1.0, "Volume >= x SMA", minval = 0.0, step = 0.1, group = "Volume")
 
 atrLength        = input.int(14, "ATR length", minval = 1, group = "Exits")
 slAtrMultiplier  = input.float(1.5, "Stop-loss x ATR", minval = 0.1, step = 0.1, group = "Exits")
-tpAtrMultiplier  = input.float(3.0, "Take-profit x ATR", minval = 0.1, step = 0.1, group = "Exits")
+targetMode       = input.enum(TargetMode.CHOCH, "Target mode", group = "Exits")
+tpAtrMultiplier  = input.float(3.0, "Take-profit x ATR (ATR mode only)", minval = 0.1, step = 0.1, group = "Exits")
 breakevenAtR     = input.float(0.0, "Move stop to breakeven at +R (0 = off)", minval = 0.0, step = 0.25, group = "Exits",
      tooltip = "R = the initial stop distance. Checked on closed bars; the new stop applies from the next bar.")
+useAtrTarget     = targetMode == TargetMode.ATR
 
 useReopenFilter  = input.bool(true, "Skip entries after market reopen", group = "Session")
 reopenSkipHours  = input.float(2.0, "Hours to skip after reopen", minval = 0.25, step = 0.25, group = "Session",
@@ -275,6 +306,8 @@ var string activeEntryId     = ""
 var int    activeStopTicks   = 0
 var int    activeTargetTicks = 0
 var bool   breakevenSet      = false
+// Initial stop distance (price) per entry ID, for net R when the trade closes.
+var map<string, float> riskByEntry = map.new<string, float>()
 
 if longSignal or shortSignal
     float  stopDistance = slAtrMultiplier * atrValue
@@ -288,20 +321,23 @@ if longSignal or shortSignal
             marker(bar_index, na, markerYloc, label.style_circle, SKIP_COLOR, "SKIP " + side + "\nsize below 1,000 units at 0.25% risk")
     else
         int    stopTicks   = math.round(stopDistance / syminfo.mintick)
-        int    targetTicks = math.round(tpAtrMultiplier * atrValue / syminfo.mintick)
+        int    targetTicks = useAtrTarget ? math.round(tpAtrMultiplier * atrValue / syminfo.mintick) : na
         string entryId     = (longSignal ? "L" : "S") + str.tostring(bar_index)
         // Placed at this close; fills at the next bar's open. `loss` and `profit`
-        // are ticks from the actual fill price.
+        // are ticks from the actual fill price. In CHOCH mode `profit` is na
+        // (no fixed target); the CHoCH exit below closes the trade.
         strategy.entry(entryId, longSignal ? strategy.long : strategy.short, qty = units, comment = side)
         strategy.exit(entryId + "-X", from_entry = entryId, loss = stopTicks, profit = targetTicks, comment_loss = STOP_TAG, comment_profit = TARGET_TAG)
         activeEntryId     := entryId
         activeStopTicks   := stopTicks
         activeTargetTicks := targetTicks
         breakevenSet      := false
+        riskByEntry.put(entryId, stopTicks * syminfo.mintick)
         if showLabels
+            string targetText = useAtrTarget ? "TP " + str.tostring(targetTicks) + "t" : "TP at CHoCH"
             string reason = (longSignal ? "close > pivot high " : "close < pivot low ") + formatPrice(level)
                  + "\nRSI " + str.tostring(rsiValue, "#.0") + "  vol/avg " + str.tostring(volume / volumeAvg, "#.00")
-                 + "\nATR " + formatPrice(atrValue) + "  SL " + str.tostring(stopTicks) + "t  TP " + str.tostring(targetTicks) + "t"
+                 + "\nATR " + formatPrice(atrValue) + "  SL " + str.tostring(stopTicks) + "t  " + targetText
                  + "\nsignal " + formatTime(time_close) + "  qty " + str.tostring(units, "#")
                  + "\nfills at the next bar's open"
             marker(bar_index, na, markerYloc, longSignal ? label.style_arrowup : label.style_arrowdown, longSignal ? LONG_COLOR : SHORT_COLOR, entryId + " " + side + " SIGNAL\n" + reason)
@@ -315,34 +351,142 @@ if breakevenAtR > 0 and barClosed and strategy.position_size != 0 and not breake
     float favourable = isLong ? high - entryPrice : entryPrice - low
     if favourable >= breakevenAtR * riskDist
         float offset = BREAKEVEN_OFFSET_TICKS * syminfo.mintick
-        float target = activeTargetTicks * syminfo.mintick
+        // CHOCH mode has no target: the limit stays na.
+        float target = useAtrTarget ? activeTargetTicks * syminfo.mintick : na
         strategy.exit(activeEntryId + "-X", from_entry = activeEntryId,
              stop = isLong ? entryPrice + offset : entryPrice - offset,
              limit = isLong ? entryPrice + target : entryPrice - target,
              comment_loss = BREAKEVEN_TAG, comment_profit = TARGET_TAG)
         breakevenSet := true
 
-var int knownClosedCount = 0
+// CHoCH exit: a confirmed close beyond the latest unbroken opposite swing
+// level (long: below the last pivot low) closes the trade at the next open.
+// The same close is also an opposite breakout; it is not traded, because a
+// position is still open on this bar (no reversal).
+if not useAtrTarget and barClosed
+    bool chochAgainstLong  = strategy.position_size > 0 and shortBreakout
+    bool chochAgainstShort = strategy.position_size < 0 and longBreakout
+    if chochAgainstLong or chochAgainstShort
+        strategy.close(activeEntryId, comment = CHOCH_TAG)
+
+var int   knownClosedCount = 0
+var int   takenClosedCount = 0
+var int   takenWinCount    = 0
+var float takenNetR        = 0.0
 if strategy.closedtrades > knownClosedCount
     int   i          = strategy.closedtrades - 1
     float entryPrice = strategy.closedtrades.entry_price(i)
     float exitPrice  = strategy.closedtrades.exit_price(i)
     float pips       = (exitPrice - entryPrice) / (syminfo.mintick * TICKS_PER_PIP) * math.sign(strategy.closedtrades.size(i))
+    string entryId   = strategy.closedtrades.entry_id(i)
+    // Net R: profit after commission and slippage / the initial money at risk.
+    float riskDist   = riskByEntry.get(entryId)
+    float netR       = strategy.closedtrades.profit(i) / (riskDist * math.abs(strategy.closedtrades.size(i)) * syminfo.pointvalue)
+    takenClosedCount += 1
+    takenWinCount    += netR > 0 ? 1 : 0
+    takenNetR        += netR
+    riskByEntry.remove(entryId)
     string exitTag   = strategy.closedtrades.exit_comment(i)
-    color  exitColor = exitTag == TARGET_TAG ? TP_EXIT_COLOR : exitTag == BREAKEVEN_TAG ? BE_EXIT_COLOR : SL_EXIT_COLOR
+    color  exitColor = exitTag == TARGET_TAG ? TP_EXIT_COLOR : exitTag == BREAKEVEN_TAG ? BE_EXIT_COLOR : exitTag == CHOCH_TAG ? CHOCH_EXIT_COLOR : SL_EXIT_COLOR
     if showLabels
         marker(bar_index, exitPrice, yloc.price, label.style_diamond, exitColor,
-             strategy.closedtrades.entry_id(i) + " EXIT " + exitTag
+             entryId + " EXIT " + exitTag
              + "\nentry " + formatPrice(entryPrice) + "  exit " + formatPrice(exitPrice)
-             + "\n" + str.tostring(pips, "#.0") + " pips  net " + str.tostring(strategy.closedtrades.profit(i), "#.##") + " USD"
+             + "\n" + str.tostring(pips, "#.0") + " pips  net " + str.tostring(strategy.closedtrades.profit(i), "#.##") + " USD  " + str.tostring(netR, "#.##") + " R"
              + "\n" + formatTime(strategy.closedtrades.exit_time(i)))
     knownClosedCount := strategy.closedtrades
 
-// Rejected breakouts: grey cross, failing filters in the tooltip.
-if showRejected and longCandidate and not longSignal
-    marker(bar_index, na, yloc.abovebar, label.style_xcross, SKIP_COLOR, "LONG rejected:" + longFailed)
-if showRejected and shortCandidate and not shortSignal
-    marker(bar_index, na, yloc.belowbar, label.style_xcross, SKIP_COLOR, "SHORT rejected:" + shortFailed)
+// ---- Shadow trades (rejected breakouts) -----------------------------------------------
+// Each rejected breakout is simulated as if it had been taken: filled at the
+// next bar's open, same ATR stop, same exit mode. No order is placed. Results
+// are in R after slippage and commission, so they compare with taken trades.
+type ShadowTrade
+    int    direction        // 1 = long, -1 = short
+    float  stopDistance
+    float  targetDistance   // na in CHOCH mode
+    float  entryPrice       // na until filled at the next bar's open
+    bool   exitPending      // CHoCH seen; exit at the next bar's open
+    bool   trendRejected
+    label  rejectMarker     // na when rejected markers are hidden
+    string rejectText
+
+var array<ShadowTrade> shadowTrades = array.new<ShadowTrade>()
+var int   shadowClosedCount = 0
+var int   shadowWinCount    = 0
+var float shadowNetR        = 0.0
+var int   shadowTrendCount  = 0
+var int   shadowTrendWins   = 0
+var float shadowTrendNetR   = 0.0
+
+// Price after slippage: buying fills higher, selling fills lower.
+slipped(float price, int side) =>
+    price + side * SHADOW_SLIPPAGE_TICKS * syminfo.mintick
+
+// Net R of a closed shadow trade, after round-trip commission.
+shadowR(ShadowTrade s, float exitPrice) =>
+    ((exitPrice - s.entryPrice) * s.direction - 2 * COMMISSION_PER_UNIT / syminfo.pointvalue) / s.stopDistance
+
+// Processed on closed bars only, after this bar's breakouts are known.
+// Order inside a bar: fill at the open, pending CHoCH exit at the open, then
+// stop, then target (stop assumed first if both are inside the bar), then a
+// new CHoCH at the close.
+if barClosed and shadowTrades.size() > 0
+    for idx = shadowTrades.size() - 1 to 0
+        ShadowTrade s = shadowTrades.get(idx)
+        float  exitPrice = na
+        string exitTag   = ""
+        if na(s.entryPrice)
+            s.entryPrice := slipped(open, s.direction)
+        else if s.exitPending
+            exitPrice := slipped(open, -s.direction)
+            exitTag   := CHOCH_TAG
+        if na(exitPrice)
+            float stopPrice = s.entryPrice - s.direction * s.stopDistance
+            bool  stopHit   = s.direction == 1 ? low <= stopPrice : high >= stopPrice
+            if stopHit
+                // A gap through the stop fills at the open.
+                float fill = s.direction == 1 ? math.min(open, stopPrice) : math.max(open, stopPrice)
+                exitPrice := slipped(fill, -s.direction)
+                exitTag   := STOP_TAG
+        if na(exitPrice) and not na(s.targetDistance)
+            float targetPrice = s.entryPrice + s.direction * s.targetDistance
+            bool  targetHit   = s.direction == 1 ? high >= targetPrice : low <= targetPrice
+            if targetHit
+                exitPrice := slipped(targetPrice, -s.direction)
+                exitTag   := TARGET_TAG
+        if na(exitPrice) and na(s.targetDistance) and (s.direction == 1 ? shortBreakout : longBreakout)
+            s.exitPending := true
+        if not na(exitPrice)
+            float r = shadowR(s, exitPrice)
+            shadowClosedCount += 1
+            shadowWinCount    += r > 0 ? 1 : 0
+            shadowNetR        += r
+            if s.trendRejected
+                shadowTrendCount += 1
+                shadowTrendWins  += r > 0 ? 1 : 0
+                shadowTrendNetR  += r
+            if not na(s.rejectMarker)
+                s.rejectMarker.set_tooltip(s.rejectText
+                     + "\nshadow " + exitTag + ": entry " + formatPrice(s.entryPrice) + "  exit " + formatPrice(exitPrice)
+                     + "\n" + str.tostring(r, "#.##") + " R  " + formatTime(time_close))
+            shadowTrades.remove(idx)
+
+// Rejected breakouts: grey cross, failing filters in the tooltip. Each one
+// also starts a shadow trade (created after the update loop, so it fills at
+// the next bar's open).
+if (longCandidate and not longSignal) or (shortCandidate and not shortSignal)
+    bool   isLong     = longCandidate and not longSignal
+    string rejectText = isLong ? "LONG rejected:" + longFailed : "SHORT rejected:" + shortFailed
+    label  m          = showRejected ? marker(bar_index, na, isLong ? yloc.abovebar : yloc.belowbar, label.style_xcross, SKIP_COLOR, rejectText + "\nshadow trade open") : na
+    shadowTrades.push(ShadowTrade.new(
+         direction      = isLong ? 1 : -1,
+         stopDistance   = slAtrMultiplier * atrValue,
+         targetDistance = useAtrTarget ? tpAtrMultiplier * atrValue : na,
+         entryPrice     = na,
+         exitPending    = false,
+         trendRejected  = not (isLong ? longTrendOk : shortTrendOk),
+         rejectMarker   = m,
+         rejectText     = rejectText))
 
 // ---- Plots --------------------------------------------------------------------------
 plot(emaFast, "EMA fast", color = color.new(color.orange, 30))
@@ -374,12 +518,19 @@ if longCandidate or shortCandidate
     rsiFailCount    += (longCandidate ? longRsiOk : shortRsiOk) ? 0 : 1
     volumeFailCount += volumeOk ? 0 : 1
 
-var table statsTable = table.new(position.top_right, 2, 8, bgcolor = color.new(color.black, 20), border_width = 1)
+// "closed trades | win % | net R" for the taken-vs-rejected comparison.
+resultText(int closedCount, int winCount, float netR) =>
+    closedCount == 0 ? "0" : str.tostring(closedCount) + " | " + str.tostring(100.0 * winCount / closedCount, "#") + "% | " + str.tostring(netR, "#.#") + " R"
+
+var table statsTable = table.new(position.top_right, 2, 11, bgcolor = color.new(color.black, 20), border_width = 1)
 if showStats and barstate.islast
-    array<string> names  = array.from("Version", "Breakouts", "Signals", "Blocked: in position", "Failed: reopen", "Failed: trend", "Failed: RSI", "Failed: volume")
-    array<int>    values = array.from(breakoutCount, takenCount, inPositionCount, reopenFailCount, trendFailCount, rsiFailCount, volumeFailCount)
-    table.cell(statsTable, 0, 0, names.get(0), text_color = color.white, text_size = size.small, text_halign = text.align_left)
-    table.cell(statsTable, 1, 0, SCRIPT_VERSION, text_color = color.white, text_size = size.small)
-    for row = 1 to names.size() - 1
+    array<string> names  = array.from("Version", "Breakouts", "Signals", "Blocked: in position", "Failed: reopen", "Failed: trend", "Failed: RSI", "Failed: volume",
+         "Taken: n | win | net", "Shadow all rejected", "Shadow trend rejected")
+    array<string> values = array.from(SCRIPT_VERSION, str.tostring(breakoutCount), str.tostring(takenCount), str.tostring(inPositionCount),
+         str.tostring(reopenFailCount), str.tostring(trendFailCount), str.tostring(rsiFailCount), str.tostring(volumeFailCount),
+         resultText(takenClosedCount, takenWinCount, takenNetR),
+         resultText(shadowClosedCount, shadowWinCount, shadowNetR),
+         resultText(shadowTrendCount, shadowTrendWins, shadowTrendNetR))
+    for row = 0 to names.size() - 1
         table.cell(statsTable, 0, row, names.get(row), text_color = color.white, text_size = size.small, text_halign = text.align_left)
-        table.cell(statsTable, 1, row, str.tostring(values.get(row - 1)), text_color = color.white, text_size = size.small)
+        table.cell(statsTable, 1, row, values.get(row), text_color = color.white, text_size = size.small)
