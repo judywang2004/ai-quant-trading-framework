@@ -34,7 +34,11 @@
 //            volume at least volumeMultiplier x SMA(volume). On forex this is
 //                   TradingView TICK volume, a weak proxy for real volume.
 //                   Default OFF since v0.8 (never rejected a trade in v0.7).
-//   Exits  : stop = slAtrMultiplier x ATR, captured on the signal bar and
+//   Exits  : stop mode SWING (default since v0.16): beyond the swing the
+//            breakout came from. Long: lowest low of the last swingLookback
+//            bars (signal bar included) minus swingBufferAtr x ATR; short:
+//            mirror. Stop mode ATR: slAtrMultiplier x ATR. Either way the
+//            distance is captured on the signal bar (from its close) and
 //            measured from the actual fill. Never moved, except by the
 //            optional breakeven move (v0.7).
 //            Target mode CHOCH (default): no fixed target. The trade is held
@@ -59,6 +63,16 @@
 // Version: bump on every change, in THREE places: this changelog, the
 // strategy() title/shorttitle and SCRIPT_VERSION. Pine requires strategy() to
 // be the first statement, so the title can't reuse the constant.
+//   v0.17 Display only, trades unchanged: tooltip times are the chart's bar
+//         time (bar open), labeled. The rejected cross now shows its signal
+//         bar; its only time used to be the shadow exit bar's CLOSE time,
+//         which looked like a wrong signal time (07:30 cross showing 18:30).
+//   v0.16 Trading logic changed. Stop mode input, default SWING: the stop
+//         sits beyond the recent swing (lowest low / highest high of the
+//         last 10 bars, plus 0.2 x ATR) instead of 1.5 x ATR. On quiet
+//         sessions the ATR stop was only 6-7 pips and normal noise hit it.
+//         ATR stop kept as an option. Inputs added last (chart values keep
+//         their positions).
 //   v0.15 Display only, trades unchanged: colored entry label ("+24000 LONG"
 //         blue, "-21000 SHORT" orange) where TradingView draws the entry
 //         arrow, with the signal details on hover; the entry comment is blank
@@ -107,8 +121,8 @@
 //   v0.1  First version: pivot breakout, trend / RSI / volume filters, ATR SL/TP.
 // =============================================================================
 strategy(
-     title                   = "EURUSD Pivot Breakout v0.15 (research prototype)",
-     shorttitle              = "Pivot BO v0.15",
+     title                   = "EURUSD Pivot Breakout v0.17 (research prototype)",
+     shorttitle              = "Pivot BO v0.17",
      overlay                 = true,
      pyramiding              = 0,
      process_orders_on_close = false,
@@ -144,7 +158,7 @@ const int    SHADOW_SLIPPAGE_TICKS  = 2
 const float  COMMISSION_PER_UNIT    = 0.000035
 // Breakeven stop sits 1 pip beyond entry so it roughly covers costs.
 const int    BREAKEVEN_OFFSET_TICKS = 10
-const string SCRIPT_VERSION     = "v0.15"
+const string SCRIPT_VERSION     = "v0.17"
 const string TIME_FORMAT        = "yyyy-MM-dd HH:mm"
 const int    MS_PER_HOUR        = 3600000
 // A gap between bars longer than this means the market has reopened.
@@ -170,6 +184,10 @@ enum DirectionMode
     LONG_ONLY  = "LONG_ONLY"
     SHORT_ONLY = "SHORT_ONLY"
     BOTH       = "BOTH"
+
+enum StopMode
+    SWING = "SWING: beyond the recent swing"
+    ATR   = "ATR: fixed x ATR"
 
 enum TargetMode
     CHOCH = "CHoCH: hold until an opposite swing break"
@@ -213,6 +231,13 @@ displayTimeZone  = input.string("America/New_York", "Label timezone", options = 
 // Last input on purpose: TradingView keeps chart input values by position.
 // Covers entries since v0.15; the title changed, its position did not.
 showTradeLabels  = input.bool(true, "Show colored trade labels (entry blue/orange, TP green, SL red)", group = "Display")
+// Added last in v0.16 for the same reason; shown in the Exits group.
+stopMode         = input.enum(StopMode.SWING, "Stop mode", group = "Exits")
+swingLookback    = input.int(10, "Swing stop: lookback bars", minval = 2, group = "Exits",
+     tooltip = "SWING mode. Long: stop below the lowest low of this many bars, signal bar included. Short: above the highest high.")
+swingBufferAtr   = input.float(0.2, "Swing stop: buffer x ATR", minval = 0.0, step = 0.05, group = "Exits",
+     tooltip = "SWING mode. Extra distance beyond the swing, so a touch of the swing itself does not stop the trade.")
+useSwingStop     = stopMode == StopMode.SWING
 
 // Any timeframe works. Designed and first tested on 15m. Every length input
 // (pivot, EMA, RSI, ATR, volume SMA) counts BARS, so on another timeframe the
@@ -227,6 +252,14 @@ rsiValue  = ta.rsi(close, rsiLength)
 volumeAvg = ta.sma(volume, volumeLength)
 // ta.atr uses RMA (Wilder smoothing).
 atrValue  = ta.atr(atrLength)
+// Stop distance from this close, used on signal bars. Computed every bar so
+// ta.lowest/ta.highest see a continuous history.
+// SWING: beyond the lowest low (long) / highest high (short) of the last
+// swingLookback bars, signal bar included, plus a buffer. ATR: x ATR.
+swingLow          = ta.lowest(low, swingLookback)
+swingHigh         = ta.highest(high, swingLookback)
+longStopDistance  = useSwingStop ? close - (swingLow - swingBufferAtr * atrValue) : slAtrMultiplier * atrValue
+shortStopDistance = useSwingStop ? (swingHigh + swingBufferAtr * atrValue) - close : slAtrMultiplier * atrValue
 
 totalVolume = ta.cum(nz(volume))
 if useVolumeFilter and barstate.islast and totalVolume == 0
@@ -360,7 +393,7 @@ var map<string, string> exitHintByEntry = map.new<string, string>()
 var map<string, string> entryInfoByEntry = map.new<string, string>()
 
 if longSignal or shortSignal
-    float  stopDistance = slAtrMultiplier * atrValue
+    float  stopDistance = longSignal ? longStopDistance : shortStopDistance
     float  units        = riskSizedUnits(stopDistance)
     string side         = longSignal ? "LONG" : "SHORT"
     float  level        = longSignal ? resistanceLevel : supportLevel
@@ -390,8 +423,8 @@ if longSignal or shortSignal
         string targetText = useAtrTarget ? "TP " + str.tostring(targetTicks) + "t" : "TP at CHoCH"
         string reason = (longSignal ? "close > pivot high " : "close < pivot low ") + formatPrice(level)
              + "\nRSI " + str.tostring(rsiValue, "#.0") + "  vol/avg " + str.tostring(volume / volumeAvg, "#.00")
-             + "\nATR " + formatPrice(atrValue) + "  SL " + str.tostring(stopTicks) + "t  " + targetText
-             + "\nsignal " + formatTime(time_close) + "  qty " + str.tostring(units, "#")
+             + "\nATR " + formatPrice(atrValue) + "  SL " + (useSwingStop ? "swing " : "ATR ") + str.tostring(stopTicks) + "t  " + targetText
+             + "\nsignal bar " + formatTime(time) + "  qty " + str.tostring(units, "#")
         entryInfoByEntry.put(entryId, reason)
         if showLabels
             marker(bar_index, na, markerYloc, longSignal ? label.style_arrowup : label.style_arrowdown, longSignal ? LONG_COLOR : SHORT_COLOR, entryId + " " + side + " SIGNAL\n" + reason + "\nfills at the next bar's open")
@@ -495,7 +528,7 @@ if strategy.closedtrades > knownClosedCount
 
 // ---- Shadow trades (rejected breakouts) -----------------------------------------------
 // Each rejected breakout is simulated as if it had been taken: filled at the
-// next bar's open, same ATR stop, same exit mode. No order is placed. Results
+// next bar's open, same stop (swing or ATR), same exit mode. No order is placed. Results
 // are in R after slippage and commission, so they compare with taken trades.
 type ShadowTrade
     int    direction        // 1 = long, -1 = short
@@ -565,7 +598,7 @@ if barClosed and shadowTrades.size() > 0
             if not na(s.rejectMarker)
                 s.rejectMarker.set_tooltip(s.rejectText
                      + "\nshadow " + exitTag + ": entry " + formatPrice(s.entryPrice) + "  exit " + formatPrice(exitPrice)
-                     + "\n" + str.tostring(r, "#.##") + " R  " + formatTime(time_close))
+                     + "\n" + str.tostring(r, "#.##") + " R  shadow exit bar " + formatTime(time))
             shadowTrades.remove(idx)
 
 // Rejected breakouts: grey cross, failing filters in the tooltip. Each one
@@ -573,11 +606,11 @@ if barClosed and shadowTrades.size() > 0
 // the next bar's open).
 if (longCandidate and not longSignal) or (shortCandidate and not shortSignal)
     bool   isLong     = longCandidate and not longSignal
-    string rejectText = isLong ? "LONG rejected:" + longFailed : "SHORT rejected:" + shortFailed
+    string rejectText = (isLong ? "LONG rejected:" + longFailed : "SHORT rejected:" + shortFailed) + "\nsignal bar " + formatTime(time)
     label  m          = showRejected ? marker(bar_index, na, isLong ? yloc.abovebar : yloc.belowbar, label.style_xcross, SKIP_COLOR, rejectText + "\nshadow trade open") : na
     shadowTrades.push(ShadowTrade.new(
          direction      = isLong ? 1 : -1,
-         stopDistance   = slAtrMultiplier * atrValue,
+         stopDistance   = isLong ? longStopDistance : shortStopDistance,
          targetDistance = useAtrTarget ? tpAtrMultiplier * atrValue : na,
          entryPrice     = na,
          exitPending    = false,
