@@ -63,6 +63,19 @@
 // Version: bump on every change, in THREE places: this changelog, the
 // strategy() title/shorttitle and SCRIPT_VERSION. Pine requires strategy() to
 // be the first statement, so the title can't reuse the constant.
+//   v0.18 Test period and display; trades unchanged with the defaults.
+//         Backtest range inputs (off by default): when on, new entries and
+//         shadow trades only start inside [start, end), and a trade still
+//         open at the end is closed at the next bar's open ("RANGE END").
+//         Exit diamonds are back, at the exit price on every trade: TP
+//         green, SL red, breakeven / range end grey. They are plotshape, not
+//         labels, so the 500-label limit can't delete them on older bars
+//         (no tooltip; the colored labels keep the details where they last).
+//         Pivot-confirmed markers are small dots instead of triangles, so
+//         they are not mistaken for signals. "Mark filter-rejected
+//         breakouts" defaults OFF, leaving label room for trade tooltips
+//         (charts that already have the script keep their saved setting).
+//         Inputs added last (chart values keep their positions).
 //   v0.17 Display only, trades unchanged: tooltip times are the chart's bar
 //         time (bar open), labeled. The rejected cross now shows its signal
 //         bar; its only time used to be the shadow exit bar's CLOSE time,
@@ -121,8 +134,8 @@
 //   v0.1  First version: pivot breakout, trend / RSI / volume filters, ATR SL/TP.
 // =============================================================================
 strategy(
-     title                   = "EURUSD Pivot Breakout v0.17 (research prototype)",
-     shorttitle              = "Pivot BO v0.17",
+     title                   = "EURUSD Pivot Breakout v0.18 (research prototype)",
+     shorttitle              = "Pivot BO v0.18",
      overlay                 = true,
      pyramiding              = 0,
      process_orders_on_close = false,
@@ -152,13 +165,14 @@ const string STOP_TAG           = "SL"
 const string TARGET_TAG         = "TP"
 const string BREAKEVEN_TAG      = "SL BE"
 const string CHOCH_TAG          = "TP CHoCH"
+const string RANGE_END_TAG      = "RANGE END"
 // Shadow-trade costs. Must match `slippage` and `commission_value` in
 // strategy() above, which can't use these constants (it must come first).
 const int    SHADOW_SLIPPAGE_TICKS  = 2
 const float  COMMISSION_PER_UNIT    = 0.000035
 // Breakeven stop sits 1 pip beyond entry so it roughly covers costs.
 const int    BREAKEVEN_OFFSET_TICKS = 10
-const string SCRIPT_VERSION     = "v0.17"
+const string SCRIPT_VERSION     = "v0.18"
 const string TIME_FORMAT        = "yyyy-MM-dd HH:mm"
 const int    MS_PER_HOUR        = 3600000
 // A gap between bars longer than this means the market has reopened.
@@ -225,7 +239,8 @@ reopenSkipHours  = input.float(2.0, "Hours to skip after reopen", minval = 0.25,
      tooltip = "The first bars after the weekend (or a holiday) gap through levels and inflate volume and ATR.")
 
 showLabels       = input.bool(true, "Show signal labels", group = "Display")
-showRejected     = input.bool(true, "Mark filter-rejected breakouts", group = "Display")
+// Default OFF since v0.18: each cross is a label, and labels share a 500 limit.
+showRejected     = input.bool(false, "Mark filter-rejected breakouts", group = "Display")
 showStats        = input.bool(true, "Show filter statistics table", group = "Display")
 displayTimeZone  = input.string("America/New_York", "Label timezone", options = ["America/New_York", "UTC"], group = "Display")
 // Last input on purpose: TradingView keeps chart input values by position.
@@ -238,6 +253,12 @@ swingLookback    = input.int(10, "Swing stop: lookback bars", minval = 2, group 
 swingBufferAtr   = input.float(0.2, "Swing stop: buffer x ATR", minval = 0.0, step = 0.05, group = "Exits",
      tooltip = "SWING mode. Extra distance beyond the swing, so a touch of the swing itself does not stop the trade.")
 useSwingStop     = stopMode == StopMode.SWING
+// Added last in v0.18 for the same reason.
+useDateRange     = input.bool(false, "Limit backtest to a date range", group = "Backtest range",
+     tooltip = "When on, new entries (and shadow trades) only start inside the range, and a trade still open at the end is closed at the next bar's open.")
+rangeStart       = input.time(timestamp("2025-01-01T00:00:00"), "Start", group = "Backtest range")
+rangeEnd         = input.time(timestamp("2030-01-01T00:00:00"), "End (exclusive)", group = "Backtest range")
+showExitDiamonds = input.bool(true, "Show exit diamonds (every trade, TP green / SL red)", group = "Display")
 
 // Any timeframe works. Designed and first tested on 15m. Every length input
 // (pivot, EMA, RSI, ATR, volume SMA) counts BARS, so on another timeframe the
@@ -367,8 +388,11 @@ shortTrendOk = not useTrendFilter or emaFast < emaSlow
 longRsiOk    = not useRsiFilter or (rsiValue > rsiMidline and rsiValue < rsiOverbought)
 shortRsiOk   = not useRsiFilter or (rsiValue < rsiMidline and rsiValue > rsiOversold)
 
-allowLong  = directionMode != DirectionMode.SHORT_ONLY
-allowShort = directionMode != DirectionMode.LONG_ONLY
+// Backtest range: judged on the signal bar's open time. Levels are still
+// tracked and used up outside the range; only entries are blocked.
+inRange    = not useDateRange or (time >= rangeStart and time < rangeEnd)
+allowLong  = directionMode != DirectionMode.SHORT_ONLY and inRange
+allowShort = directionMode != DirectionMode.LONG_ONLY and inRange
 flat       = strategy.position_size == 0
 
 longCandidate  = allowLong and flat and longBreakout
@@ -458,6 +482,13 @@ if not useAtrTarget and barClosed
         strategy.close(activeEntryId, comment = BLANK_EXIT_COMMENT)
         exitHintByEntry.put(activeEntryId, CHOCH_TAG)
 
+// Backtest range end: close a trade still open, once, at the next bar's open,
+// unless a CHoCH close is already on its way. A breakeven hint is replaced.
+string pendingClose = exitHintByEntry.get(activeEntryId)
+if useDateRange and barClosed and time >= rangeEnd and strategy.position_size != 0 and pendingClose != CHOCH_TAG and pendingClose != RANGE_END_TAG
+    strategy.close(activeEntryId, comment = BLANK_EXIT_COMMENT)
+    exitHintByEntry.put(activeEntryId, RANGE_END_TAG)
+
 // Colored entry label on the FILL bar, where TradingView draws the entry
 // arrow: below the bar for a long, above it for a short.
 entryLabel(int fillBar, string entryId, float signedSize, float fillPrice) =>
@@ -474,6 +505,11 @@ var string lastLabeledEntryId = ""
 if showTradeLabels and strategy.opentrades > 0 and strategy.opentrades.entry_id(0) != lastLabeledEntryId
     entryLabel(strategy.opentrades.entry_bar_index(0), strategy.opentrades.entry_id(0), strategy.opentrades.size(0), strategy.opentrades.entry_price(0))
     lastLabeledEntryId := strategy.opentrades.entry_id(0)
+
+// Exit diamond for this bar (plotted below): price and color, na when no
+// trade closed. Same colors as the exit labels.
+float exitDiamondPrice = na
+color exitDiamondColor = na
 
 var int   knownClosedCount = 0
 var int   takenClosedCount = 0
@@ -499,12 +535,15 @@ if strategy.closedtrades > knownClosedCount
     string exitHint  = exitHintByEntry.get(entryId)
     float  exitMove  = (exitPrice - entryPrice) * math.sign(strategy.closedtrades.size(i))
     string exitKind  = exitHint == CHOCH_TAG ? CHOCH_TAG
+         : exitHint == RANGE_END_TAG ? RANGE_END_TAG
          : exitMove <= 0 ? STOP_TAG
          : exitHint == BREAKEVEN_TAG and exitMove < 0.5 * riskDist ? BREAKEVEN_TAG
          : useAtrTarget ? TARGET_TAG : STOP_TAG
     exitHintByEntry.remove(entryId)
-    color  exitColor = exitKind == BREAKEVEN_TAG ? BE_EXIT_COLOR
+    color  exitColor = exitKind == BREAKEVEN_TAG or exitKind == RANGE_END_TAG ? BE_EXIT_COLOR
          : exitKind == STOP_TAG ? SL_EXIT_COLOR : TP_EXIT_COLOR
+    exitDiamondPrice := exitPrice
+    exitDiamondColor := exitColor
     if showTradeLabels and strategy.closedtrades.entry_id(i) != lastLabeledEntryId
         entryLabel(strategy.closedtrades.entry_bar_index(i), entryId, strategy.closedtrades.size(i), entryPrice)
         lastLabeledEntryId := entryId
@@ -621,9 +660,13 @@ if (longCandidate and not longSignal) or (shortCandidate and not shortSignal)
 // ---- Plots --------------------------------------------------------------------------
 plot(emaFast, "EMA fast", color = color.new(color.orange, 30))
 plot(emaSlow, "EMA slow", color = color.new(color.blue, 30))
-// Confirmed pivots, drawn on their CONFIRMATION bar: when the level became tradable.
-plotshape(not na(pivotHigh), "Pivot high confirmed", shape.triangledown, location.abovebar, color.new(RESISTANCE_COLOR, 40), size = size.tiny)
-plotshape(not na(pivotLow), "Pivot low confirmed", shape.triangleup, location.belowbar, color.new(SUPPORT_COLOR, 40), size = size.tiny)
+// Confirmed pivots, drawn on their CONFIRMATION bar: when the level became
+// tradable. Small dots (triangles until v0.17 looked like signals).
+plotshape(not na(pivotHigh), "Pivot high confirmed", shape.circle, location.abovebar, color.new(RESISTANCE_COLOR, 40), size = size.tiny)
+plotshape(not na(pivotLow), "Pivot low confirmed", shape.circle, location.belowbar, color.new(SUPPORT_COLOR, 40), size = size.tiny)
+// Exit diamonds at the exit price, on the bar where the trade closed. A plot,
+// not a label, so every trade keeps its diamond however long the history.
+plotshape(showExitDiamonds ? exitDiamondPrice : na, "Exit diamond", shape.diamond, location.absolute, exitDiamondColor, size = size.small)
 
 // ---- Filter statistics ----------------------------------------------------------------
 // Counts every breakout so the bottleneck filter is visible. A breakout that
